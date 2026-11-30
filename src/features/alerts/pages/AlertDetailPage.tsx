@@ -2,15 +2,16 @@ import { AdvancedMarker, Pin } from '@vis.gl/react-google-maps';
 import { useCallback } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type { Ambulancia } from '@/core/domain/ambulancia';
-import { ETIQUETA_ESTADO_ALERTA, ETIQUETA_PRIORIDAD } from '@/core/domain/alerta';
+import { ETIQUETA_ESTADO_ALERTA, ETIQUETA_PRIORIDAD, type Alerta } from '@/core/domain/alerta';
 import { formatoDuracion } from '@/core/domain/alerta-duraciones';
 import { colorDePrioridad, ETIQUETA_SIN_PRIORIDAD } from '@/core/domain/alerta-vista';
+import type { EventoAlerta } from '@/core/domain/evento';
 import type { Hospital } from '@/core/domain/hospital';
 import { nombreCompleto, type Personal } from '@/core/domain/personal';
 import { useDeps } from '@/lib/deps-context';
 import { formatoFechaHora } from '@/lib/format';
-import { useCarga } from '@/lib/use-carga';
 import { useSuscripcion } from '@/lib/use-suscripcion';
+import { useSuscripcionClave } from '@/lib/use-suscripcion-clave';
 import { Badge, EmptyState, MapaBase, Spinner, tonoEstadoAlerta, tonoPrioridad } from '@/shared-ui';
 import { DuracionesAlerta } from '../components/DuracionesAlerta';
 import { FotosAlerta } from '../components/FotosAlerta';
@@ -33,8 +34,9 @@ export default function AlertDetailPage() {
   const { id = '' } = useParams();
   const { alertas, ambulancias, personal, hospitales } = useDeps();
 
-  const alerta = useCarga(() => alertas.obtenerPorId(id), `alerta:${id}`);
-  const eventos = useCarga(() => alertas.listarEventos(id), `eventos:${id}`);
+  // En vivo: la alerta y su línea de tiempo (subcolección `eventos`) se actualizan solas.
+  const alerta = useSuscripcionClave<Alerta | null>((cb, err) => alertas.suscribirPorId(id, cb, err), `alerta:${id}`);
+  const eventos = useSuscripcionClave<EventoAlerta[]>((cb, err) => alertas.suscribirEventos(id, cb, err), `eventos:${id}`);
   const amb = useSuscripcion<Ambulancia[]>(useCallback((cb, err) => ambulancias.suscribir(cb, err), [ambulancias]));
   const cond = useSuscripcion<Personal[]>(useCallback((cb, err) => personal.suscribir('conductor', cb, err), [personal]));
   const para = useSuscripcion<Personal[]>(useCallback((cb, err) => personal.suscribir('paramedico', cb, err), [personal]));

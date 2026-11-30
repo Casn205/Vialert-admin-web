@@ -6,7 +6,7 @@ import { ETIQUETA_SIN_PRIORIDAD, filtrarAlertas, rangoDeFechas, rangoUltimosDias
 import type { Ambulancia } from '@/core/domain/ambulancia';
 import { useDeps } from '@/lib/deps-context';
 import { formatoFechaHora } from '@/lib/format';
-import { useAlertasRango } from '@/lib/use-alertas-rango';
+import { useAlertasRangoEnVivo } from '@/lib/use-alertas-rango-en-vivo';
 import { useSuscripcion } from '@/lib/use-suscripcion';
 import { Badge, Button, campoClase, DataTable, Spinner, tonoEstadoAlerta, tonoPrioridad, type Columna } from '@/shared-ui';
 
@@ -41,11 +41,12 @@ export default function AlertsListPage() {
 
   const personalizado = rango === 'personalizado' ? rangoDeFechas(desde, hasta) : null;
   const rangoInvalido = rango === 'personalizado' && personalizado === null;
-  const consulta = useAlertasRango({
+  const consulta = useAlertasRangoEnVivo({
     clave: rango === 'personalizado' ? `${desde}|${hasta}` : rango,
     rango: () => {
       if (rango === 'personalizado') return personalizado ?? rangoUltimosDias(1, new Date());
-      return rangoUltimosDias(rango === 'hoy' ? 1 : Number(rango), new Date());
+      // Sin `hasta`: las alertas que se creen mientras la página está abierta aparecen en vivo.
+      return { desde: rangoUltimosDias(rango === 'hoy' ? 1 : Number(rango), new Date()).desde };
     },
     incluirLegado,
   });

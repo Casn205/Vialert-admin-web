@@ -20,6 +20,7 @@ import type {
   AlertaRepository,
   AmbulanciaRepository,
   FiltroAlertasRango,
+  FiltroSuscripcionRango,
   HospitalRepository,
   OnError,
   PersonalRepository,
@@ -32,20 +33,37 @@ import { Store } from './store';
 const uuid = () => crypto.randomUUID();
 
 export class InMemoryAlertaRepository implements AlertaRepository {
+  private readonly eventos: Store<Record<string, EventoAlerta[]>>;
+
+  /** `eventos` puede ser un objeto simple (se envuelve en un `Store`) o un `Store` que otros pueden modificar. */
   constructor(
     private readonly alertas: Store<Alerta[]>,
-    private readonly eventos: Record<string, EventoAlerta[]>,
-  ) {}
+    eventos: Record<string, EventoAlerta[]> | Store<Record<string, EventoAlerta[]>>,
+  ) {
+    this.eventos = eventos instanceof Store ? eventos : new Store(eventos);
+  }
 
   suscribirActivas(cb: (a: Alerta[]) => void): Unsubscribe {
     return this.alertas.subscribe((l) => cb(l.filter((a) => a.estado === 'activa' || a.estado === 'enProceso')));
   }
 
   async listarPorRango(f: FiltroAlertasRango): Promise<{ alertas: Alerta[]; truncado: boolean }> {
+    return this.enRango(this.alertas.get(), f);
+  }
+
+  suscribirPorRango(
+    f: FiltroSuscripcionRango,
+    cb: (r: { alertas: Alerta[]; truncado: boolean }) => void,
+    _onError?: OnError,
+  ): Unsubscribe {
+    return this.alertas.subscribe((todas) => cb(this.enRango(todas, f)));
+  }
+
+  /** Filtro común de `listarPorRango` y `suscribirPorRango`. Sin `hasta` no hay límite superior. */
+  private enRango(todas: readonly Alerta[], f: FiltroSuscripcionRango): { alertas: Alerta[]; truncado: boolean } {
     const tope = f.limite ?? LIMITE_ALERTAS_DEFAULT;
-    const dentro = (d: Date | null) => d !== null && d >= f.desde && d <= f.hasta;
-    const lista = this.alertas
-      .get()
+    const dentro = (d: Date | null) => d !== null && d >= f.desde && (f.hasta === undefined || d <= f.hasta);
+    const lista = todas
       .filter((a) => dentro(a.createdAtServer) || (f.incluirLegado === true && a.createdAtServer === null && dentro(a.createdAt)))
       .sort((a, b) => (fechaCreacion(b)?.getTime() ?? 0) - (fechaCreacion(a)?.getTime() ?? 0));
     return { alertas: lista.slice(0, tope), truncado: lista.length > tope };
@@ -56,7 +74,19 @@ export class InMemoryAlertaRepository implements AlertaRepository {
   }
 
   async listarEventos(alertaId: string): Promise<EventoAlerta[]> {
-    return [...(this.eventos[alertaId] ?? [])].sort((a, b) => (a.ts?.getTime() ?? 0) - (b.ts?.getTime() ?? 0));
+    return this.eventosOrdenados(this.eventos.get(), alertaId);
+  }
+
+  suscribirPorId(id: string, cb: (a: Alerta | null) => void, _onError?: OnError): Unsubscribe {
+    return this.alertas.subscribe((todas) => cb(todas.find((a) => a.id === id) ?? null));
+  }
+
+  suscribirEventos(alertaId: string, cb: (e: EventoAlerta[]) => void, _onError?: OnError): Unsubscribe {
+    return this.eventos.subscribe((todos) => cb(this.eventosOrdenados(todos, alertaId)));
+  }
+
+  private eventosOrdenados(todos: Record<string, EventoAlerta[]>, alertaId: string): EventoAlerta[] {
+    return [...(todos[alertaId] ?? [])].sort((a, b) => (a.ts?.getTime() ?? 0) - (b.ts?.getTime() ?? 0));
   }
 }
 

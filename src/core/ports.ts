@@ -37,14 +37,40 @@ export interface FiltroAlertasRango extends RangoFechas {
   limite?: number;
 }
 
+/**
+ * Filtro de `suscribirPorRango`. A diferencia de `FiltroAlertasRango`, `hasta` es opcional:
+ * sin `hasta` no hay límite superior y las alertas creadas después de suscribirse entran en vivo.
+ */
+export interface FiltroSuscripcionRango {
+  desde: Date;
+  hasta?: Date;
+  /** Además de `createdAtServer`, busca alertas antiguas por `createdAt` (ISO). */
+  incluirLegado?: boolean;
+  /** Default: `LIMITE_ALERTAS_DEFAULT`. */
+  limite?: number;
+}
+
 export interface AlertaRepository {
   /** Alertas en estado `activa` o `enProceso`, en vivo. */
   suscribirActivas(cb: (a: Alerta[]) => void, onError: OnError): Unsubscribe;
   /** Alertas por rango de `createdAtServer`, más recientes primero. `truncado` si se alcanzó el límite. */
   listarPorRango(f: FiltroAlertasRango): Promise<{ alertas: Alerta[]; truncado: boolean }>;
+  /**
+   * Igual que `listarPorRango`, pero en vivo: entrega el resultado completo al empezar y de nuevo
+   * cada vez que una alerta del rango se crea, cambia o sale de él.
+   */
+  suscribirPorRango(
+    f: FiltroSuscripcionRango,
+    cb: (r: { alertas: Alerta[]; truncado: boolean }) => void,
+    onError: OnError,
+  ): Unsubscribe;
   obtenerPorId(id: string): Promise<Alerta | null>;
   /** Línea de tiempo de una alerta, `ts` ascendente. */
   listarEventos(alertaId: string): Promise<EventoAlerta[]>;
+  /** Una alerta en vivo. Entrega `null` si no existe (o si se elimina mientras se observa). */
+  suscribirPorId(id: string, cb: (a: Alerta | null) => void, onError: OnError): Unsubscribe;
+  /** Línea de tiempo de una alerta en vivo, `ts` ascendente. Los eventos nuevos llegan al registrarse. */
+  suscribirEventos(alertaId: string, cb: (e: EventoAlerta[]) => void, onError: OnError): Unsubscribe;
 }
 
 export interface UbicacionRepository {

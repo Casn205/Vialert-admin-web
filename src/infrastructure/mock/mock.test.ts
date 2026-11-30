@@ -1,12 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Ambulancia } from '@/core/domain/ambulancia';
 import type { Alerta } from '@/core/domain/alerta';
+import type { EventoAlerta } from '@/core/domain/evento';
 import type { Personal } from '@/core/domain/personal';
 import type { Ubicacion } from '@/core/domain/ubicacion';
 import { ApiError } from '../api/api-client';
+import { InMemoryAlertaRepository } from './in-memory-repositories';
 import { estadistica } from './mock-kpi';
 import { createMockDeps } from './mock-deps';
 import { crearSeed } from './seed';
+import { Store } from './store';
 
 const AHORA = new Date('2026-11-20T15:00:00Z');
 const deps = () => createMockDeps({ movimiento: false, ahora: AHORA });
@@ -47,6 +50,193 @@ describe('InMemoryAlertaRepository', () => {
     expect(r.alertas).toHaveLength(2);
     expect(r.truncado).toBe(true);
   });
+  describe('suscribirPorRango', () => {
+    const DIA = 86_400_000;
+    const desde = new Date(AHORA.getTime() - 7 * DIA);
+    /** Repositorio sobre un almacén que el test puede modificar para simular cambios en vivo. */
+    const conAlmacen = () => {
+      const seed = crearSeed(AHORA);
+      const store = new Store<Alerta[]>(seed.alertas);
+      return { repo: new InMemoryAlertaRepository(store, seed.eventos), store, seed };
+    };
+    const ids = (r: { alertas: Alerta[] }) => r.alertas.map((a) => a.id);
+
+    it('entrega el resultado enseguida y de nuevo en cada cambio', () => {
+      const { repo, store, seed } = conAlmacen();
+      const emisiones: string[][] = [];
+      const off = repo.suscribirPorRango({ desde }, (r) => emisiones.push(ids(r)), () => {});
+      expect(emisiones).toHaveLength(1);
+
+      const nueva: Alerta = { ...seed.alertas[0]!, id: 'al-nueva', createdAtServer: new Date(AHORA.getTime() + 60_000) };
+      store.update((l) => [nueva, ...l]);
+
+      expect(emisiones).toHaveLength(2);
+      expect(emisiones[1]![0]).toBe('al-nueva'); // la más reciente primero
+      off();
+    });
+
+    it('sin `hasta` incluye alertas posteriores al momento de suscribirse; con `hasta` no', () => {
+      const { repo, store, seed } = conAlmacen();
+      const futura: Alerta = { ...seed.alertas[0]!, id: 'al-futura', createdAtServer: new Date(AHORA.getTime() + 3_600_000) };
+      store.update((l) => [futura, ...l]);
+
+      let abierta!: string[];
+      let cerrada!: string[];
+      repo.suscribirPorRango({ desde }, (r) => (abierta = ids(r)), () => {})();
+      repo.suscribirPorRango({ desde, hasta: AHORA }, (r) => (cerrada = ids(r)), () => {})();
+
+      expect(abierta).toContain('al-futura');
+      expect(cerrada).not.toContain('al-futura');
+    });
+
+    it('refleja el cambio de estado de una alerta existente', () => {
+      const { repo, store } = conAlmacen();
+      let ultimo!: Alerta[];
+      repo.suscribirPorRango({ desde }, (r) => (ultimo = r.alertas), () => {});
+      expect(ultimo.find((a) => a.id === 'al-1')?.estado).toBe('activa');
+
+      store.update((l) => l.map((a) => (a.id === 'al-1' ? { ...a, estado: 'atendida' as const } : a)));
+
+      expect(ultimo.find((a) => a.id === 'al-1')?.estado).toBe('atendida');
+    });
+
+    it('respeta incluirLegado y el límite (con `truncado`)', () => {
+      const { repo } = conAlmacen();
+      const amplio = { desde: new Date(AHORA.getTime() - 40 * DIA) };
+      let sin!: Alerta[];
+      let con!: Alerta[];
+      let limitado!: { alertas: Alerta[]; truncado: boolean };
+      repo.suscribirPorRango(amplio, (r) => (sin = r.alertas), () => {})();
+      repo.suscribirPorRango({ ...amplio, incluirLegado: true }, (r) => (con = r.alertas), () => {})();
+      repo.suscribirPorRango({ ...amplio, limite: 2 }, (r) => (limitado = r), () => {})();
+
+      expect(sin.some((a) => a.createdAtServer === null)).toBe(false);
+      expect(con.some((a) => a.createdAtServer === null)).toBe(true);
+      expect(limitado.alertas).toHaveLength(2);
+      expect(limitado.truncado).toBe(true);
+    });
+
+    it('deja de notificar al desuscribirse', () => {
+      const { repo, store, seed } = conAlmacen();
+      const cb = vi.fn();
+      const off = repo.suscribirPorRango({ desde }, cb, () => {});
+      off();
+      store.update((l) => [{ ...seed.alertas[0]!, id: 'x' }, ...l]);
+      expect(cb).toHaveBeenCalledOnce(); // solo la emisión inicial
+      expect(store.cantidadSuscriptores).toBe(0);
+    });
+
+    it('da el mismo resultado que listarPorRango para el mismo filtro', async () => {
+      const { repo } = conAlmacen();
+      for (const f of [
+        { desde, hasta: AHORA },
+        { desde: new Date(AHORA.getTime() - 40 * DIA), hasta: AHORA, incluirLegado: true },
+        { desde: new Date(0), hasta: AHORA, limite: 3 },
+      ]) {
+        let enVivo!: { alertas: Alerta[]; truncado: boolean };
+        repo.suscribirPorRango(f, (r) => (enVivo = r), () => {})();
+        expect(enVivo).toEqual(await repo.listarPorRango(f));
+      }
+    });
+  });
+
+  describe('suscribirPorId y suscribirEventos', () => {
+    const conAlmacenes = () => {
+      const seed = crearSeed(AHORA);
+      const alertas = new Store<Alerta[]>(seed.alertas);
+      const eventos = new Store<Record<string, EventoAlerta[]>>(seed.eventos);
+      return { repo: new InMemoryAlertaRepository(alertas, eventos), alertas, eventos, seed };
+    };
+
+    it('suscribirPorId entrega la alerta enseguida y cada vez que cambia', () => {
+      const { repo, alertas } = conAlmacenes();
+      const vistas: (Alerta | null)[] = [];
+      const off = repo.suscribirPorId('al-1', (a) => vistas.push(a), () => {});
+      expect(vistas[0]?.id).toBe('al-1');
+      expect(vistas[0]?.estado).toBe('activa');
+
+      alertas.update((l) => l.map((a) => (a.id === 'al-1' ? { ...a, estado: 'enProceso' as const } : a)));
+
+      expect(vistas.at(-1)?.estado).toBe('enProceso');
+      off();
+    });
+
+    it('suscribirPorId entrega null si no existe o si se elimina mientras se observa', () => {
+      const { repo, alertas } = conAlmacenes();
+      let ultima: Alerta | null | undefined;
+      repo.suscribirPorId('no-existe', (a) => (ultima = a), () => {})();
+      expect(ultima).toBeNull();
+
+      repo.suscribirPorId('al-1', (a) => (ultima = a), () => {});
+      expect(ultima?.id).toBe('al-1');
+      alertas.update((l) => l.filter((a) => a.id !== 'al-1'));
+      expect(ultima).toBeNull();
+    });
+
+    it('suscribirEventos entrega la línea de tiempo en orden y los eventos nuevos al final', () => {
+      const { repo, eventos } = conAlmacenes();
+      let ultima!: EventoAlerta[];
+      repo.suscribirEventos('al-2', (e) => (ultima = e), () => {});
+      expect(ultima.map((e) => e.tipo)).toEqual(['creada', 'tomada', 'ruta_iniciada']);
+
+      const llegada: EventoAlerta = { id: 'al-2-e9', tipo: 'llegada', ts: new Date(AHORA.getTime() + 60_000), ambulanciaId: 'amb-2', meta: {} };
+      eventos.update((e) => ({ ...e, 'al-2': [...(e['al-2'] ?? []), llegada] }));
+
+      expect(ultima.map((e) => e.tipo)).toEqual(['creada', 'tomada', 'ruta_iniciada', 'llegada']);
+    });
+
+    it('suscribirEventos ordena por hora aunque se agreguen desordenados', () => {
+      const { repo, eventos } = conAlmacenes();
+      let ultima!: EventoAlerta[];
+      repo.suscribirEventos('al-2', (e) => (ultima = e), () => {});
+      const antiguo: EventoAlerta = { id: 'viejo', tipo: 'liberada', ts: new Date(0), ambulanciaId: null, meta: {} };
+      eventos.update((e) => ({ ...e, 'al-2': [...(e['al-2'] ?? []), antiguo] }));
+      expect(ultima[0]!.id).toBe('viejo');
+    });
+
+    it('suscribirEventos entrega [] para una alerta sin eventos', () => {
+      const { repo } = conAlmacenes();
+      let ultima: EventoAlerta[] | undefined;
+      repo.suscribirEventos('al-8', (e) => (ultima = e), () => {})();
+      expect(ultima).toEqual([]);
+    });
+
+    it('da el mismo resultado que obtenerPorId y listarEventos', async () => {
+      const { repo } = conAlmacenes();
+      let alerta: Alerta | null | undefined;
+      let eventos: EventoAlerta[] | undefined;
+      repo.suscribirPorId('al-5', (a) => (alerta = a), () => {})();
+      repo.suscribirEventos('al-5', (e) => (eventos = e), () => {})();
+      expect(alerta).toEqual(await repo.obtenerPorId('al-5'));
+      expect(eventos).toEqual(await repo.listarEventos('al-5'));
+    });
+
+    it('deja de notificar al desuscribirse y no deja suscriptores colgados', () => {
+      const { repo, alertas, eventos, seed } = conAlmacenes();
+      const cbAlerta = vi.fn();
+      const cbEventos = vi.fn();
+      const off1 = repo.suscribirPorId('al-1', cbAlerta, () => {});
+      const off2 = repo.suscribirEventos('al-2', cbEventos, () => {});
+      off1();
+      off2();
+      alertas.update((l) => [{ ...seed.alertas[0]!, id: 'x' }, ...l]);
+      eventos.update((e) => ({ ...e }));
+      expect(cbAlerta).toHaveBeenCalledOnce(); // solo la inicial
+      expect(cbEventos).toHaveBeenCalledOnce();
+      expect(alertas.cantidadSuscriptores).toBe(0);
+      expect(eventos.cantidadSuscriptores).toBe(0);
+    });
+
+    it('sigue aceptando un objeto simple de eventos (como en createMockDeps)', async () => {
+      const seed = crearSeed(AHORA);
+      const repo = new InMemoryAlertaRepository(new Store(seed.alertas), seed.eventos);
+      let ultima!: EventoAlerta[];
+      repo.suscribirEventos('al-5', (e) => (ultima = e), () => {})();
+      expect(ultima).toHaveLength(7);
+      expect(await repo.listarEventos('al-5')).toHaveLength(7);
+    });
+  });
+
   it('lista eventos en orden cronológico', async () => {
     const ev = await deps().alertas.listarEventos('al-2');
     expect(ev[0]?.tipo).toBe('creada');

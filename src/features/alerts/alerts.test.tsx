@@ -1,9 +1,13 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import { Route, Routes } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import type { Alerta } from '@/core/domain/alerta';
+import type { EventoAlerta } from '@/core/domain/evento';
+import type { Deps } from '@/core/ports';
+import { InMemoryAlertaRepository } from '@/infrastructure/mock/in-memory-repositories';
 import { createMockDeps } from '@/infrastructure/mock/mock-deps';
 import { crearSeed } from '@/infrastructure/mock/seed';
+import { Store } from '@/infrastructure/mock/store';
 import { renderConDeps } from '@/test/render';
 import AlertDetailPage from './pages/AlertDetailPage';
 import AlertsListPage from './pages/AlertsListPage';
@@ -15,6 +19,48 @@ async function abrirLista(deps = createMockDeps({ movimiento: false })) {
   const r = renderConDeps(<AlertsListPage />, { deps });
   await waitFor(() => expect(screen.getByText(/^\d+ alertas?$/)).toBeInTheDocument());
   return r;
+}
+
+/** Reemplaza la suscripción por rango de la lista por un resultado fijo. */
+function fijarRango(deps: Deps, resultado: { alertas: Alerta[]; truncado: boolean }) {
+  deps.alertas.suscribirPorRango = vi.fn().mockImplementation((_f, cb: (r: typeof resultado) => void) => {
+    cb(resultado);
+    return () => {};
+  });
+}
+
+/** Abre la lista sobre un repositorio cuyo almacén se puede modificar para simular cambios en vivo. */
+async function abrirListaEnVivo() {
+  const seed = crearSeed();
+  const store = new Store<Alerta[]>(seed.alertas);
+  const deps = createMockDeps({ movimiento: false });
+  deps.alertas = new InMemoryAlertaRepository(store, seed.eventos);
+  const r = await abrirLista(deps);
+  return { ...r, store, seed };
+}
+
+/** Reemplaza la suscripción a una alerta por un resultado fijo. */
+function fijarAlerta(deps: Deps, alerta: Alerta | null) {
+  deps.alertas.suscribirPorId = vi.fn().mockImplementation((_id, cb: (a: Alerta | null) => void) => {
+    cb(alerta);
+    return () => {};
+  });
+}
+
+/** Abre el detalle sobre repositorios cuyos almacenes (alertas y eventos) se pueden modificar en vivo. */
+function abrirDetalleEnVivo(id: string) {
+  const seed = crearSeed();
+  const alertas = new Store<Alerta[]>(seed.alertas);
+  const eventos = new Store<Record<string, EventoAlerta[]>>(seed.eventos);
+  const deps = createMockDeps({ movimiento: false });
+  deps.alertas = new InMemoryAlertaRepository(alertas, eventos);
+  const r = renderConDeps(
+    <Routes>
+      <Route path="/alertas/:id" element={<AlertDetailPage />} />
+    </Routes>,
+    { deps, ruta: `/alertas/${id}` },
+  );
+  return { ...r, alertas, eventos };
 }
 
 function abrirDetalle(id: string, deps = createMockDeps({ movimiento: false })) {
@@ -63,7 +109,7 @@ describe('AlertsListPage', () => {
     const seed = crearSeed();
     const deps = createMockDeps({ movimiento: false });
     const rara: Alerta = { ...seed.alertas[0]!, id: 'x', type: 'Rescate animal' };
-    deps.alertas.listarPorRango = vi.fn().mockResolvedValue({ alertas: [rara], truncado: false });
+    fijarRango(deps, { alertas: [rara], truncado: false });
     await abrirLista(deps);
     const opciones = within(screen.getByLabelText('Tipo')).getAllByRole('option').map((o) => o.textContent);
     expect(opciones).toEqual(['Todos', 'Accidente', 'Emergencia médica', 'Incendio', 'Otro', 'Rescate animal']);
@@ -107,7 +153,7 @@ describe('AlertsListPage', () => {
   it('avisa si el resultado se truncó', async () => {
     const deps = createMockDeps({ movimiento: false });
     const base = (await deps.alertas.listarPorRango({ desde: new Date(0), hasta: new Date(9e12) })).alertas;
-    deps.alertas.listarPorRango = vi.fn().mockResolvedValue({ alertas: base, truncado: true });
+    fijarRango(deps, { alertas: base, truncado: true });
     await abrirLista(deps);
     expect(screen.getByRole('status')).toHaveTextContent('Hay más alertas en este rango');
   });
@@ -121,7 +167,7 @@ describe('AlertsListPage', () => {
       type: i % 2 ? 'Incendio' : 'Accidente',
     }));
     const deps = createMockDeps({ movimiento: false });
-    deps.alertas.listarPorRango = vi.fn().mockResolvedValue({ alertas: muchas, truncado: false });
+    fijarRango(deps, { alertas: muchas, truncado: false });
     const { user } = await abrirLista(deps);
     expect(filasDeLaTabla()).toHaveLength(25);
     expect(screen.getByText('Página 1 de 3')).toBeInTheDocument();
@@ -133,6 +179,40 @@ describe('AlertsListPage', () => {
     expect(screen.getByRole('button', { name: 'Siguiente' })).toBeDisabled();
     await user.selectOptions(screen.getByLabelText('Tipo'), 'Incendio');
     expect(screen.getByText('Página 1 de 2')).toBeInTheDocument();
+  });
+
+  it('una alerta creada con la página abierta aparece sin recargar', async () => {
+    const { store, seed } = await abrirListaEnVivo();
+    expect(screen.getByText('6 alertas')).toBeInTheDocument();
+
+    const ahora = new Date(); // posterior al momento en que se abrió la lista
+    const nueva: Alerta = { ...seed.alertas[0]!, id: 'al-nueva', type: 'Incendio', description: 'Recién creada', createdAt: ahora, createdAtServer: ahora, estado: 'activa', prioridad: 'alta', simulada: false };
+    act(() => store.update((l) => [nueva, ...l]));
+
+    expect(await screen.findByText('7 alertas')).toBeInTheDocument();
+    expect(textoFilas()[0]).toContain('Recién creada'); // la más reciente va arriba
+  });
+
+  it('una alerta que cambia de estado se actualiza en su fila', async () => {
+    const { store } = await abrirListaEnVivo();
+    const fila = () => filasDeLaTabla().find((f) => f.textContent?.includes('Choque entre dos vehículos'))!;
+    expect(fila()).toHaveTextContent('Activa');
+
+    act(() => store.update((l) => l.map((a) => (a.id === 'al-1' ? { ...a, estado: 'atendida' as const } : a))));
+
+    await waitFor(() => expect(fila()).toHaveTextContent('Atendida'));
+    expect(screen.getByText('6 alertas')).toBeInTheDocument(); // cambia la fila, no la cantidad
+  });
+
+  it('los filtros se aplican también a lo que llega en vivo', async () => {
+    const { user, store } = await abrirListaEnVivo();
+    await user.selectOptions(screen.getByLabelText('Estado'), 'enProceso');
+    expect(screen.getByText('1 alerta')).toBeInTheDocument();
+
+    act(() => store.update((l) => l.map((a) => (a.id === 'al-1' ? { ...a, estado: 'enProceso' as const } : a))));
+
+    expect(await screen.findByText('2 alertas')).toBeInTheDocument();
+    expect(textoFilas().every((f) => f.includes('En proceso'))).toBe(true);
   });
 
   it('cada fila enlaza a su detalle', async () => {
@@ -174,7 +254,7 @@ describe('AlertDetailPage', () => {
       etaInicialSeg: 420,
     };
     const deps = createMockDeps({ movimiento: false });
-    deps.alertas.obtenerPorId = vi.fn().mockResolvedValue(vector);
+    fijarAlerta(deps, vector);
     abrirDetalle('vector', deps);
     const dur = within(await screen.findByRole('region', { name: 'Duraciones' }));
     const valor = (e: string) => dur.getByText(e).nextSibling?.textContent;
@@ -233,7 +313,13 @@ describe('AlertDetailPage', () => {
 
   it('si falla la carga, ofrece reintentar', async () => {
     const deps = createMockDeps({ movimiento: false });
-    deps.alertas.obtenerPorId = vi.fn().mockRejectedValueOnce(new Error('sin conexión')).mockResolvedValue(null);
+    let intento = 0;
+    deps.alertas.suscribirPorId = vi.fn().mockImplementation((_id, cb: (a: Alerta | null) => void, onError: (e: Error) => void) => {
+      intento += 1;
+      if (intento === 1) onError(new Error('sin conexión'));
+      else cb(null);
+      return () => {};
+    });
     const { user } = abrirDetalle('al-1', deps);
     expect(await screen.findByText('sin conexión')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Reintentar' }));
@@ -243,10 +329,48 @@ describe('AlertDetailPage', () => {
   it('el personal o la unidad que ya no existen se muestran como "(eliminado)"', async () => {
     const seed = crearSeed();
     const deps = createMockDeps({ movimiento: false });
-    deps.alertas.obtenerPorId = vi.fn().mockResolvedValue({ ...seed.alertas[0]!, ambulanciaAsignada: 'fantasma', conductorId: 'c-99', paramedicoId: null });
+    fijarAlerta(deps, { ...seed.alertas[0]!, ambulanciaAsignada: 'fantasma', conductorId: 'c-99', paramedicoId: null });
     abrirDetalle('al-1', deps);
     const atencion = within(await screen.findByRole('region', { name: 'Atención' }));
     await waitFor(() => expect(atencion.getAllByText('(eliminado)')).toHaveLength(2));
+  });
+
+  it('un evento nuevo aparece en la línea de tiempo sin recargar', async () => {
+    const { eventos } = abrirDetalleEnVivo('al-2');
+    const linea = within(await screen.findByRole('region', { name: 'Línea de tiempo' }));
+    expect(await linea.findAllByRole('listitem')).toHaveLength(3); // creada, tomada, ruta iniciada
+
+    const llegada: EventoAlerta = { id: 'al-2-e99', tipo: 'llegada', ts: new Date(), ambulanciaId: 'amb-2', meta: { origen: 'temporizador' } };
+    act(() => eventos.update((e) => ({ ...e, 'al-2': [...(e['al-2'] ?? []), llegada] })));
+
+    await waitFor(() => expect(linea.getAllByRole('listitem')).toHaveLength(4));
+    expect(linea.getAllByRole('listitem').at(-1)).toHaveTextContent('Llegada al lugar'); // al final, en orden
+  });
+
+  it('el estado y las duraciones se actualizan junto con la alerta', async () => {
+    const { alertas } = abrirDetalleEnVivo('al-1');
+    const dur = within(await screen.findByRole('region', { name: 'Duraciones' }));
+    expect(screen.getByText('Activa')).toBeInTheDocument();
+    expect(dur.getByText('Asignación').nextSibling).toHaveTextContent('Sin dato');
+
+    act(() =>
+      alertas.update((l) =>
+        l.map((a) => (a.id === 'al-1' ? { ...a, estado: 'enProceso' as const, tomadaAt: new Date(a.createdAtServer!.getTime() + 40_000) } : a)),
+      ),
+    );
+
+    expect(await screen.findByText('En proceso')).toBeInTheDocument();
+    expect(screen.queryByText('Activa')).not.toBeInTheDocument();
+    expect(dur.getByText('Asignación').nextSibling).toHaveTextContent('40 s');
+  });
+
+  it('si la alerta se elimina mientras se observa, avisa que no existe', async () => {
+    const { alertas } = abrirDetalleEnVivo('al-1');
+    expect(await screen.findByRole('heading', { level: 1, name: 'Accidente' })).toBeInTheDocument();
+
+    act(() => alertas.update((l) => l.filter((a) => a.id !== 'al-1')));
+
+    expect(await screen.findByText('Alerta no encontrada')).toBeInTheDocument();
   });
 
   it('con una foto, al hacer clic se amplía', async () => {
